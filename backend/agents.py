@@ -1,5 +1,6 @@
 import json
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List, Optional
 from backend.schemas import BrandProfile, PostVariant, Critique, JudgeResult
 from backend.prompts import (
     brand_inference_prompt,
@@ -8,85 +9,111 @@ from backend.prompts import (
     revise_prompt,
     judge_prompt,
 )
-from backend.providers.factory import get_provider
+from backend.providers.base import AIProvider
 
-provider = get_provider()
 
-def infer_brand(event: str) -> BrandProfile:
-    data = provider.generate_json(brand_inference_prompt(event))
+def infer_brand(intent: str, url_text: str, provider: AIProvider) -> BrandProfile:
+    data = provider.generate_json(brand_inference_prompt(intent, url_text))
     return BrandProfile(**data)
 
-def generate_variants(intent: str, platform: str, event: str, brand: BrandProfile, n_variants: int = 3) -> List[PostVariant]:
-    brand_json = brand.model_dump_json(indent=2)
-    variants: List[PostVariant] = []
-    for k in range(1, n_variants + 1):
-        data = provider.generate_json(post_generation_prompt(intent, platform, event, brand_json, k))
-        variant = PostVariant(
-            platform=platform,
-            caption=data["caption"].strip(),
-            text_overlay=data["text_overlay"].strip(),
-            image_prompt=data["image_prompt"].strip(),
-        )
-        variants.append(variant)
-    return variants
 
-def critique_post(platform: str, event: str, brand: BrandProfile, post: PostVariant) -> Critique:
-    brand_json = brand.model_dump_json(indent=2)
-    post_json = json.dumps(
-        {"caption": post.caption, "text_overlay": post.text_overlay, "image_prompt": post.image_prompt},
-        ensure_ascii=False,
-        indent=2,
+def _generate_single_variant(intent, platform, event, brand_json, variant_id, provider):
+    data = provider.generate_json(
+        post_generation_prompt(intent, platform, event, brand_json, variant_id)
     )
-    data = provider.generate_json(critique_prompt(platform, event, brand_json, post_json))
+    return PostVariant(
+        platform=platform,
+        caption=data["caption"].strip(),
+        text_overlay=data["text_overlay"].strip(),
+        image_prompt=data["image_prompt"].strip(),
+    )
+
+
+def generate_variants(intent, platform, event, brand, provider, n_variants=3):
+    """Generate n variants in parallel."""
+    brand_json = brand.model_dump_json(indent=2)
+    with ThreadPoolExecutor(max_workers=n_variants) as pool:
+        futures = {
+            pool.submit(_generate_single_variant, intent, platform, event, brand_json, k, provider): k
+            for k in range(1, n_variants + 1)
+        }
+        results = {}
+        for fut in as_completed(futures):
+            results[futures[fut]] = fut.result()
+    return [results[k] for k in range(1, n_variants + 1)]
+
+
+def _post_to_json(post: PostVariant) -> str:
+    return json.dumps(
+        {"caption": post.caption, "text_overlay": post.text_overlay, "image_prompt": post.image_prompt},
+        ensure_ascii=False, indent=2,
+    )
+
+
+def critique_post(platform, event, brand, post, provider):
+    data = provider.generate_json(
+        critique_prompt(platform, event, brand.model_dump_json(indent=2), _post_to_json(post))
+    )
     return Critique(**data)
 
 
-def judge_post(platform: str, event: str, brand: BrandProfile, post: PostVariant) -> JudgeResult:
-    """Independent scoring pass used to rank variants.
-
-    This is intentionally a separate model call from the critique loop so that
-    we can compare multiple variants with a consistent rubric.
-    """
-    brand_json = brand.model_dump_json(indent=2)
-    post_json = json.dumps(
-        {"caption": post.caption, "text_overlay": post.text_overlay, "image_prompt": post.image_prompt},
-        ensure_ascii=False,
-        indent=2,
+def judge_post(platform, event, brand, post, provider):
+    data = provider.generate_json(
+        judge_prompt(platform, event, brand.model_dump_json(indent=2), _post_to_json(post))
     )
-    data = provider.generate_json(judge_prompt(platform, event, brand_json, post_json))
     return JudgeResult(**data)
 
 
-def revise_post(event: str, platform: str, brand: BrandProfile, post: PostVariant, critique: Critique, human_feedback: Optional[str] = None) -> PostVariant:
-    brand_json = brand.model_dump_json(indent=2)
-    post_json = json.dumps(
-        {"caption": post.caption, "text_overlay": post.text_overlay, "image_prompt": post.image_prompt},
-        ensure_ascii=False,
-        indent=2,
+def revise_post(event, platform, brand, post, critique, provider, human_feedback=None):
+    data = provider.generate_json(
+        revise_prompt(event, platform, brand.model_dump_json(indent=2), _post_to_json(post),
+                      critique.model_dump_json(indent=2), human_feedback)
     )
-    critique_json = critique.model_dump_json(indent=2)
-    data = provider.generate_json(revise_prompt(event, platform, brand_json, post_json, critique_json, human_feedback))
     post.caption = data["caption"].strip()
     post.text_overlay = data["text_overlay"].strip()
     post.image_prompt = data["image_prompt"].strip()
     return post
 
-def attach_background_image(post: PostVariant) -> PostVariant:
-    # Generate a background image (or mock placeholder) and attach base64 string
-    b64 = provider.generate_image_b64(post.image_prompt)
-    post.background_image_b64 = b64
+
+def attach_background_image(post: PostVariant, provider: AIProvider) -> PostVariant:
+    post.background_image_b64 = provider.generate_image_b64(post.image_prompt)
     return post
 
-def agentic_self_feedback_loop(event: str, platform: str, brand: BrandProfile, post: PostVariant, n_iters: int = 2) -> PostVariant:
+
+def agentic_self_feedback_loop(event, platform, brand, post, provider, n_iters=2):
+    """Critique → revise loop (sequential per variant)."""
     for _ in range(n_iters):
-        c = critique_post(platform, event, brand, post)
+        c = critique_post(platform, event, brand, post, provider)
         post.critiques.append(c)
-        post = revise_post(event, platform, brand, post, c)
+        post = revise_post(event, platform, brand, post, c, provider)
     return post
 
 
-def score_variants(event: str, platform: str, brand: BrandProfile, variants: List[PostVariant]) -> List[PostVariant]:
-    """Attach judge scores to each variant."""
-    for v in variants:
-        v.judge = judge_post(platform, event, brand, v)
+def _improve_single_variant(event, platform, brand, variant, provider, n_iters):
+    v = agentic_self_feedback_loop(event, platform, brand, variant, provider, n_iters)
+    return attach_background_image(v, provider)
+
+
+def improve_variants_parallel(event, platform, brand, variants, provider, n_iters=2):
+    """Run feedback loops + image gen for all variants in parallel."""
+    with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+        futures = {
+            pool.submit(_improve_single_variant, event, platform, brand, v, provider, n_iters): i
+            for i, v in enumerate(variants)
+        }
+        results = {}
+        for fut in as_completed(futures):
+            results[futures[fut]] = fut.result()
+    return [results[i] for i in range(len(variants))]
+
+
+def score_variants(event, platform, brand, variants, provider):
+    """Score all variants in parallel."""
+    with ThreadPoolExecutor(max_workers=len(variants)) as pool:
+        futures = {
+            pool.submit(judge_post, platform, event, brand, v, provider): i
+            for i, v in enumerate(variants)
+        }
+        for fut in as_completed(futures):
+            variants[futures[fut]].judge = fut.result()
     return variants

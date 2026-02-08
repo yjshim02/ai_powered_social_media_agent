@@ -1,24 +1,28 @@
 from pydantic import BaseModel, Field
-from typing import List, Literal, Optional, Dict, Any
+from typing import Dict, Any, List, Literal, Optional
 
-EventType = Literal["Super Bowl", "Olympics"]
 PlatformType = Literal["LinkedIn", "Instagram"]
 
+
 class GenerateRequest(BaseModel):
-    intent: str = Field(..., description="What the user wants to post")
-    event: EventType
+    intent: str
+    url: str
+    event: str = ""
     platform: PlatformType
-    constraints: Optional[Dict[str, Any]] = Field(default=None, description="Optional: date, tone, CTA, etc.")
-    rag_payload: Optional[Dict[str, Any]] = Field(default=None, description="Optional: speaker names, prizes, etc.")
+    api_key: Optional[str] = None
+
 
 class RefineRequest(BaseModel):
-    selected_post: Dict[str, Any] = Field(..., description="The chosen post object to refine")
-    feedback: str = Field(..., description="User feedback for edits")
+    selected_post: Dict[str, Any]
+    feedback: str
+    api_key: Optional[str] = None
+
 
 class BrandProfile(BaseModel):
     brand_voice: Dict[str, Any]
     visual_identity: Dict[str, Any]
     language_rules: Dict[str, Any]
+
 
 class Critique(BaseModel):
     brand_consistency: int = Field(..., ge=1, le=5)
@@ -37,11 +41,12 @@ class JudgeResult(BaseModel):
     visual_readability: int = Field(..., ge=0, le=100)
     rationale: str
 
+
 class PostVariant(BaseModel):
     platform: PlatformType
     caption: str
     text_overlay: str
     image_prompt: str
-    background_image_b64: Optional[str] = None  # base64-encoded PNG (OpenAI) or SVG (mock)
+    background_image_b64: Optional[str] = None
     critiques: List[Critique] = Field(default_factory=list)
     judge: Optional[JudgeResult] = None

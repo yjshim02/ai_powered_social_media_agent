@@ -1,51 +1,48 @@
-# AI Social Media Agent (Streamlit + FastAPI)
+# AI Social Media Agent
 
-This project implements the hackathon spec:
-- Brand inference (restricted to Super Bowl / Olympics context)
-- Multi-variant post generation (caption + overlay + background image prompt + optional generated image)
-- Agentic self-critique loop (2 iterations)
-- Separate judge-scoring pass to rank variants (uses a second model call)
-- Human-in-the-loop refinement (regenerate from selected variant)
+AI-powered social media post generator. Give it a URL and intent — it scrapes the page for brand context, generates multiple post variants with agentic self-critique loops, scores them, and lets you refine with feedback.
 
-## Quickstart (Mock mode — no API key needed)
+## How it works
+
+1. **Brand inference** — scrapes the URL, feeds the text + your intent to GPT to infer brand voice, visual identity, and language rules
+2. **Variant generation** — creates 3 distinct post variants (caption + overlay + image prompt) in parallel
+3. **Self-critique loop** — each variant goes through 2 rounds of automated critique → revise
+4. **Judge scoring** — a separate scoring pass ranks variants 0-100 on brand fit, clarity, CTA, and visual readability
+5. **Human refinement** — select a variant, give feedback, and it refines further
+
+## Setup
+
 ```bash
-python -m venv .venv
-# Windows: .venv\Scripts\activate
-# macOS/Linux: source .venv/bin/activate
-
 pip install -r requirements.txt
+```
 
+Create a `.env` file in the project root:
+
+```
+OPENAI_API_KEY=sk-your-key-here
+```
+
+## Run
+
+```bash
 # Terminal 1: backend
-uvicorn backend.main:app --reload --port 8000
+uvicorn backend.main:app --reload
 
 # Terminal 2: frontend
 streamlit run frontend/app.py
 ```
 
-## OpenAI mode (when you get credits)
-Set env vars:
-```bash
-# Windows PowerShell
-setx AI_PROVIDER "openai"
-setx OPENAI_API_KEY "YOUR_KEY"
-setx OPENAI_TEXT_MODEL "gpt-5.2"
-setx OPENAI_IMAGE_MODEL "gpt-image-1"
+## Config (optional env vars)
 
-# macOS/Linux
-export AI_PROVIDER=openai
-export OPENAI_API_KEY="YOUR_KEY"
-export OPENAI_TEXT_MODEL="gpt-5.2"
-export OPENAI_IMAGE_MODEL="gpt-image-1"
-```
+| Variable | Default | Description |
+|---|---|---|
+| `OPENAI_API_KEY` | — | Required |
+| `OPENAI_TEXT_MODEL` | `gpt-4o` | Text generation model |
+| `OPENAI_IMAGE_MODEL` | `dall-e-3` | Image generation model |
+| `OPENAI_TIMEOUT_S` | `120` | API timeout in seconds |
 
-Then run the same commands as above.
+## API
 
-## API Endpoints
-- POST /generate  -> returns 3 post variants (each improved by 2 critique loops)
-- Each returned variant includes a `judge` block with 0-100 scores and rationale
-- POST /refine    -> refines a selected variant given user feedback
-
-## Notes
-- The image layer supports:
-  - mock: returns a simple placeholder SVG (so your demo always works)
-  - openai: uses `client.images.generate(...)` and returns base64 PNG data
+- `POST /generate` — generates 3 scored variants from URL + intent
+- `POST /refine` — refines a selected variant with user feedback
+- `GET /health` — health check
